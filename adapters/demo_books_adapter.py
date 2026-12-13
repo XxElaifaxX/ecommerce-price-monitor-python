@@ -7,8 +7,9 @@ import logging
 import random
 import re
 import time
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Callable, Sequence
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -45,8 +46,56 @@ CURRENCY_MAP: dict[str, str] = {
     "€": "EUR",
 }
 
-PRICE_PATTERN = re.compile(r"([£$€])?\s*([0-9]+(?:[.,][0-9]{1,2})?)")
+RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+# Matches standard and European prices with optional thousands separators:
+# e.g. $1,299.99 | €1.299,99 | £51.77 | 1,234,567.89 | $1,200
+PRICE_PATTERN = re.compile(
+    r"([£$€])?\s*(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
+)
 SLUG_ID_PATTERN = re.compile(r"_(\d+)/index\.html$", re.IGNORECASE)
+
+
+def _normalize_numeric_price(numeric_str: str) -> Decimal:
+    """Parse a locale-formatted numeric string (`1,299.99` or `1.299,99`) into exact `Decimal`."""
+    raw = numeric_str.strip()
+    if "," in raw and "." in raw:
+        if raw.rfind(".") > raw.rfind(","):
+            # US/UK format: 1,299.99
+            normalized = raw.replace(",", "")
+        else:
+            # EU/LATAM format: 1.299,99
+            normalized = raw.replace(".", "").replace(",", ".")
+    elif "," in raw:
+        parts = raw.split(",")
+        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3):
+            # Thousands separator: 1,200 or 1,200,000
+            normalized = raw.replace(",", "")
+        else:
+            # Decimal comma: 51,77
+            normalized = raw.replace(",", ".")
+    elif "." in raw:
+        parts = raw.split(".")
+        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and len(parts[0]) <= 3):
+            # Thousands separator: 1.200 or 1.200.000
+            normalized = raw.replace(".", "")
+        else:
+            normalized = raw
+    else:
+        normalized = raw
+
+    try:
+        return Decimal(normalized).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValueError(f"Could not convert '{numeric_str}' to Decimal price") from exc
+
+
+def _safe_http_url(candidate: str, fallback: str) -> str:
+    """Allow only HTTP/HTTPS URLs; reject javascript:/file:/data: schemes."""
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+        return candidate
+    return fallback
 
 
 class DemoBooksAdapter(BaseScraperAdapter):
@@ -55,7 +104,8 @@ class DemoBooksAdapter(BaseScraperAdapter):
     Features:
     - Configurable request timeouts and random polite rate-limiting delays.
     - User-Agent rotation on every outbound HTTP request.
-    - Exponential backoff retries on transient transport errors and 5xx/429 responses.
+    - Exponential backoff retries strictly on transient transport errors and 429/5xx responses.
+    - Exact `Decimal`-based price parsing supporting US and EU thousands separators.
     - Offline-testable `parse_product` and `parse_catalog_page` methods.
     """
 
@@ -107,9 +157,10 @@ class DemoBooksAdapter(BaseScraperAdapter):
             self._sleep(delay)
 
     def _fetch_html(self, client: httpx.Client, url: str) -> str | None:
-        """Fetch HTML with User-Agent rotation and exponential backoff retries.
+        """Fetch HTML with User-Agent rotation and backoff retries strictly on transient errors.
 
-        Returns `None` on HTTP 404 (end of pagination), or raises on persistent failure.
+        Non-transient 4xx errors (e.g. 400, 401, 403) fail fast on the first attempt without retry.
+        Returns `None` on HTTP 404 (end of pagination).
         """
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
@@ -123,35 +174,48 @@ class DemoBooksAdapter(BaseScraperAdapter):
                 if response.status_code == 404:
                     self.logger.info("Received 404 at %s; reached end of catalog.", url)
                     return None
-                if response.status_code in {429, 500, 502, 503, 504}:
+                if response.status_code in RETRYABLE_HTTP_STATUSES:
                     raise httpx.HTTPStatusError(
                         f"Transient HTTP {response.status_code} for {url}",
                         request=response.request,
                         response=response,
                     )
+                # Non-transient 4xx errors fail immediately without retrying
                 response.raise_for_status()
                 response.encoding = response.encoding or "utf-8"
                 return response.text
-            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
-                last_error = exc
-                if attempt >= self.max_retries:
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 0
+                if status_code not in RETRYABLE_HTTP_STATUSES:
                     self.logger.error(
-                        "Failed fetching %s after %d attempts: %s",
+                        "Non-retryable HTTP %d fetching %s; aborting immediately.",
+                        status_code,
                         url,
-                        self.max_retries,
-                        exc,
                     )
                     raise
-                backoff = self.backoff_factor * (2 ** (attempt - 1))
-                self.logger.warning(
-                    "Attempt %d/%d failed for %s (%s). Retrying in %.2fs...",
-                    attempt,
-                    self.max_retries,
+                last_error = exc
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = exc
+
+            if attempt >= self.max_retries:
+                self.logger.error(
+                    "Failed fetching %s after %d attempts (%s).",
                     url,
-                    exc,
-                    backoff,
+                    self.max_retries,
+                    type(last_error).__name__,
                 )
-                self._sleep(backoff)
+                assert last_error is not None
+                raise last_error
+            backoff = self.backoff_factor * (2 ** (attempt - 1))
+            self.logger.warning(
+                "Attempt %d/%d failed for %s (%s). Retrying in %.2fs...",
+                attempt,
+                self.max_retries,
+                url,
+                type(last_error).__name__,
+                backoff,
+            )
+            self._sleep(backoff)
 
         if last_error is not None:
             raise last_error
@@ -205,8 +269,8 @@ class DemoBooksAdapter(BaseScraperAdapter):
         products: list[ProductItem] = []
 
         for article in soup.select("article.product_pod"):
-            item = self.parse_product(
-                str(article),
+            item = self._parse_product_card(
+                article,
                 source_url=page_url,
                 default_category=category,
             )
@@ -240,9 +304,11 @@ class DemoBooksAdapter(BaseScraperAdapter):
         if link_el is None:
             raise ValueError("Unable to locate product title link (`h3 a`) in HTML snippet.")
 
-        title = (link_el.get("title") or link_el.get_text(strip=True)).strip()
+        raw_title = link_el.get("title")
+        title = (str(raw_title) if raw_title else link_el.get_text(strip=True)).strip()
         href = str(link_el.get("href") or "").strip()
-        product_url = urljoin(source_url, href) if href else source_url
+        resolved_url = urljoin(source_url, href) if href else source_url
+        product_url = _safe_http_url(resolved_url, source_url)
 
         price_el = soup.select_one("p.price_color")
         if price_el is None:
@@ -273,7 +339,8 @@ class DemoBooksAdapter(BaseScraperAdapter):
         default_category: str,
     ) -> ProductItem:
         main_block = soup.select_one("div.product_main")
-        assert main_block is not None
+        if main_block is None:
+            raise ValueError("Unable to locate `div.product_main` container on detail page.")
 
         title_el = main_block.select_one("h1")
         if title_el is None:
@@ -312,15 +379,22 @@ class DemoBooksAdapter(BaseScraperAdapter):
         )
 
     @staticmethod
-    def _parse_price_and_currency(raw_price: str) -> tuple[float, str]:
+    def _parse_price_decimal(raw_price: str) -> tuple[Decimal, str]:
+        """Parse currency and exact `Decimal` price supporting US (`$1,299.99`) and EU (`1.299,99`) formats."""
         cleaned = raw_price.replace("Â", "").strip()
         match = PRICE_PATTERN.search(cleaned)
         if not match:
             raise ValueError(f"Could not parse price from '{raw_price}'")
         symbol, numeric_str = match.group(1), match.group(2)
         currency = CURRENCY_MAP.get(symbol or "£", "GBP")
-        price = float(numeric_str.replace(",", "."))
-        return round(price, 2), currency
+        price = _normalize_numeric_price(numeric_str)
+        return price, currency
+
+    @classmethod
+    def _parse_price_and_currency(cls, raw_price: str) -> tuple[float, str]:
+        """Parse price via exact `Decimal` arithmetic and return `(float, currency_code)`."""
+        price_dec, currency = cls._parse_price_decimal(raw_price)
+        return float(price_dec), currency
 
     @staticmethod
     def _normalize_stock(raw_stock: str) -> str:

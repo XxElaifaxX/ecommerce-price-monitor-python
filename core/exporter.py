@@ -1,4 +1,4 @@
-"""Clean export utilities for styled Excel (.xlsx) and CSV reports."""
+"""Clean export utilities for styled Excel (.xlsx) and CSV reports with formula-injection protection."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import csv
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlparse
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -13,6 +14,37 @@ from openpyxl.utils import get_column_letter
 
 from adapters.base_adapter import ProductItem
 from core.database import PriceAlert
+
+FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+DANGEROUS_URL_SCHEMES: frozenset[str] = frozenset({"javascript", "file", "data", "vbscript"})
+
+
+def sanitize_spreadsheet_cell(value: Any) -> Any:
+    """Neutralize CSV/Excel Formula Injection (CWE-1236) on untrusted string values.
+
+    If a string starts with `=`, `+`, `-`, `@`, `\\t`, or `\\r` (even after leading spaces),
+    prefixes a single quote (`'`) so spreadsheet engines treat it strictly as literal text.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip(" ")
+    if value[0] in FORMULA_PREFIXES or (stripped and stripped[0] in FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def sanitize_export_url(value: Any) -> str:
+    """Validate exported URLs, rejecting dangerous schemes (`javascript:`, `file:`, `data:`)."""
+    if value is None:
+        return ""
+    raw = str(value).strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme in DANGEROUS_URL_SCHEMES or (scheme and scheme not in {"http", "https"}):
+        return ""
+    return str(sanitize_spreadsheet_cell(raw))
 
 
 PRODUCT_COLUMNS: list[tuple[str, str]] = [
@@ -55,10 +87,23 @@ class ReportExporter:
         return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     @staticmethod
+    def _safe_filename(filename: str | None, default_stem: str, extension: str) -> str:
+        raw_name = Path(filename).name if filename else f"{default_stem}{extension}"
+        if not raw_name.lower().endswith(extension):
+            raw_name += extension
+        return raw_name
+
+    @staticmethod
     def _normalize_row(record: ProductItem | PriceAlert | dict[str, Any]) -> dict[str, Any]:
         if isinstance(record, dict):
             return record
         return record.to_dict()
+
+    @staticmethod
+    def _sanitize_value(key: str, value: Any) -> Any:
+        if key == "url":
+            return sanitize_export_url(value)
+        return sanitize_spreadsheet_cell(value)
 
     def export_csv(
         self,
@@ -66,11 +111,9 @@ class ReportExporter:
         *,
         filename: str | None = None,
     ) -> Path:
-        """Write scraped products to a UTF-8 CSV file (Excel-compatible BOM)."""
+        """Write scraped products to a UTF-8 CSV file (Excel-compatible BOM) with formula protection."""
         self._ensure_dir()
-        target_name = filename or f"price_report_{self._timestamp_slug()}.csv"
-        if not target_name.lower().endswith(".csv"):
-            target_name += ".csv"
+        target_name = self._safe_filename(filename, f"price_report_{self._timestamp_slug()}", ".csv")
         output_path = self.export_dir / target_name
 
         field_keys = [key for key, _ in PRODUCT_COLUMNS]
@@ -81,7 +124,7 @@ class ReportExporter:
             writer.writerow(header_labels)
             for item in products:
                 row = self._normalize_row(item)
-                writer.writerow([row.get(key, "") for key in field_keys])
+                writer.writerow([self._sanitize_value(key, row.get(key, "")) for key in field_keys])
 
         return output_path
 
@@ -94,13 +137,13 @@ class ReportExporter:
     ) -> Path:
         """Write scraped products (and optional alerts) to a styled `.xlsx` workbook."""
         self._ensure_dir()
-        target_name = filename or f"price_report_{self._timestamp_slug()}.xlsx"
-        if not target_name.lower().endswith(".xlsx"):
-            target_name += ".xlsx"
+        target_name = self._safe_filename(filename, f"price_report_{self._timestamp_slug()}", ".xlsx")
         output_path = self.export_dir / target_name
 
         wb = Workbook()
         products_ws = wb.active
+        if products_ws is None:  # pragma: no cover - defensive openpyxl guard
+            products_ws = wb.create_sheet(title="Products")
         products_ws.title = "Products"
         self._populate_sheet(
             ws=products_ws,
@@ -156,10 +199,10 @@ class ReportExporter:
             cell.alignment = Alignment(horizontal="center", vertical="center")
             cell.border = cell_border
 
-        # Write rows
+        # Write sanitized rows
         for row_offset, record in enumerate(records, start=2):
             row_dict = self._normalize_row(record)
-            ws.append([row_dict.get(key) for key, _ in columns])
+            ws.append([self._sanitize_value(key, row_dict.get(key)) for key, _ in columns])
             is_zebra = row_offset % 2 == 1
             for col_idx, (key, _) in enumerate(columns, start=1):
                 cell = ws.cell(row=row_offset, column=col_idx)

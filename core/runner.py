@@ -1,4 +1,4 @@
-"""Orchestrator with exponential backoff retries, rate-limiting, and User-Agent rotation."""
+"""Orchestrator with single-layer transient retry policy, atomic batch persistence, and reporting."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Callable, Sequence
 import httpx
 
 from adapters.base_adapter import BaseScraperAdapter, ProductItem
-from adapters.demo_books_adapter import DEFAULT_USER_AGENTS
+from adapters.demo_books_adapter import DEFAULT_USER_AGENTS, RETRYABLE_HTTP_STATUSES
 from core.database import PriceAlert, PriceDatabase
 from core.exporter import ReportExporter
 from core.notifier import ConsoleNotifier, NotificationManager
@@ -35,10 +35,9 @@ class RunSummary:
 
 
 class ResilientHttpClient:
-    """Reusable HTTP client offering User-Agent rotation, polite delays, and backoff retries.
+    """Reusable HTTP client offering User-Agent rotation, polite delays, and transient backoff retries.
 
-    Custom store adapters can compose this helper instead of re-implementing
-    transport resiliency on every site.
+    Never retries non-transient 4xx responses (400, 401, 403, 404).
     """
 
     def __init__(
@@ -57,7 +56,7 @@ class ResilientHttpClient:
         self.min_delay = min_delay
         self.max_delay = max_delay
         self.timeout = timeout
-        self.max_retries = max_retries
+        self.max_retries = max(1, int(max_retries))
         self.backoff_factor = backoff_factor
         self.user_agents = tuple(user_agents) or DEFAULT_USER_AGENTS
         self._client = client or httpx.Client(follow_redirects=True, timeout=timeout)
@@ -79,33 +78,41 @@ class ResilientHttpClient:
             self._sleep(delay)
 
     def get_text(self, url: str) -> str:
-        """Perform an HTTP GET with rotating User-Agent and exponential backoff."""
+        """Perform an HTTP GET with rotating User-Agent and backoff strictly on transient errors."""
+        last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             headers = {"User-Agent": self.next_user_agent()}
             try:
                 response = self._client.get(url, headers=headers, timeout=self.timeout)
-                if response.status_code in {429, 500, 502, 503, 504}:
+                if response.status_code in RETRYABLE_HTTP_STATUSES:
                     raise httpx.HTTPStatusError(
-                        f"Retryable status {response.status_code} for {url}",
+                        f"Retryable status {response.status_code}",
                         request=response.request,
                         response=response,
                     )
                 response.raise_for_status()
                 return response.text
-            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
-                if attempt >= self.max_retries:
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code if exc.response is not None else 0
+                if status not in RETRYABLE_HTTP_STATUSES:
                     raise
-                backoff = self.backoff_factor * (2 ** (attempt - 1))
-                self.logger.warning(
-                    "HTTP attempt %d/%d failed for %s (%s); sleeping %.2fs",
-                    attempt,
-                    self.max_retries,
-                    url,
-                    exc,
-                    backoff,
-                )
-                self._sleep(backoff)
-        raise RuntimeError(f"Unreachable retry loop exit for {url}")
+                last_exc = exc
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+
+            if attempt >= self.max_retries:
+                assert last_exc is not None
+                raise last_exc
+            backoff = self.backoff_factor * (2 ** (attempt - 1))
+            self.logger.warning(
+                "HTTP attempt %d/%d failed (%s); sleeping %.2fs",
+                attempt,
+                self.max_retries,
+                type(last_exc).__name__,
+                backoff,
+            )
+            self._sleep(backoff)
+        raise RuntimeError("Unreachable retry loop exit")
 
     def close(self) -> None:
         if self._owns_client:
@@ -113,7 +120,7 @@ class ResilientHttpClient:
 
 
 class MonitoringRunner:
-    """End-to-end orchestrator connecting Adapter -> Database -> Notifier -> Exporter."""
+    """End-to-end orchestrator connecting Adapter -> Database (atomic batch) -> Notifier -> Exporter."""
 
     def __init__(
         self,
@@ -136,31 +143,6 @@ class MonitoringRunner:
         self._sleep = sleep_fn
         self.logger = logger or logging.getLogger("price_monitor.runner")
 
-    def _fetch_with_retry(self, pages: int) -> list[ProductItem]:
-        """Guard catalog extraction with runner-level exponential backoff."""
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                return self.adapter.fetch_catalog(max_pages=pages)
-            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
-                if attempt >= self.max_retries:
-                    self.logger.error(
-                        "Adapter '%s' exhausted retries (%d): %s",
-                        self.adapter.adapter_name,
-                        self.max_retries,
-                        exc,
-                    )
-                    raise
-                backoff = self.backoff_factor * (2 ** (attempt - 1))
-                self.logger.warning(
-                    "Catalog fetch attempt %d/%d failed (%s). Retrying in %.2fs...",
-                    attempt,
-                    self.max_retries,
-                    exc,
-                    backoff,
-                )
-                self._sleep(backoff)
-        return []
-
     def run(
         self,
         *,
@@ -170,7 +152,10 @@ class MonitoringRunner:
         alert_on_increase: bool = False,
         items_override: Sequence[ProductItem] | None = None,
     ) -> RunSummary:
-        """Execute a full scrape -> persist -> alert -> export cycle."""
+        """Execute a full scrape -> atomic persist -> alert -> export cycle.
+
+        Delegates HTTP retry handling strictly to the adapter to avoid nested 3x3 retry loops.
+        """
         started = time.perf_counter()
         self.logger.info(
             "Starting monitoring run | adapter=%s pages=%d threshold=%.2f%% export=%s",
@@ -183,7 +168,7 @@ class MonitoringRunner:
         items = (
             list(items_override)
             if items_override is not None
-            else self._fetch_with_retry(pages=pages)
+            else self.adapter.fetch_catalog(max_pages=pages)
         )
 
         new_products = 0
@@ -192,12 +177,13 @@ class MonitoringRunner:
         stock_changes = 0
         all_alerts: list[PriceAlert] = []
 
-        for item in items:
-            result = self.database.record_product(
-                item,
-                drop_threshold_pct=threshold_pct,
-                alert_on_increase=alert_on_increase,
-            )
+        # Persist entire run inside a single atomic SQLite transaction (no TOCTOU, no partial state)
+        batch_results = self.database.record_batch(
+            items,
+            drop_threshold_pct=threshold_pct,
+            alert_on_increase=alert_on_increase,
+        )
+        for result in batch_results:
             if result.is_new:
                 new_products += 1
             elif result.price_direction == "down":
